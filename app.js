@@ -3,21 +3,7 @@
 
   var CFG = window.UAOA_I18N_REVIEW || {};
   var Hub = window.I18nHub;
-  var MODULE_ORDER = ['common', 'course', 'welcome', 'survey', 'm1', 'm2', 'm3', 'm4', 'm5', 'summary', 'embeds', 'player'];
-  var MODULE_LABELS = {
-    common: 'Common UI',
-    course: 'Course outline (sidebar)',
-    welcome: 'About Course & Introduction',
-    survey: 'Survey',
-    m1: 'Module 1',
-    m2: 'Module 2',
-    m3: 'Module 3',
-    m4: 'Module 4',
-    m5: 'Module 5',
-    summary: 'Summary & Exit',
-    embeds: 'Chrome embeds',
-    player: 'Player / system labels',
-  };
+  var Chapters = window.ReviewChapters;
 
   var state = {
     user: null,
@@ -28,17 +14,23 @@
     locales: [],
     locale: '',
     module: 'common',
+    chapters: [],
     sourceRows: [],
     translations: {},
-    lock: null,
     canEdit: false,
+    lock: null,
+    name: '',
+    leaseTimer: null,
     isAdmin: false,
+    focuses: {},
+    focusHeartbeatTimer: null,
     editingKey: null,
     editingDraft: null,
     editingDraftKey: null,
     pendingKey: null,
     pendingAction: null,
     filter: '',
+    todoOnly: false,
     rowsCache: [],
     approveQueue: {},
     approveHeld: [],
@@ -46,6 +38,8 @@
     approveFlushTimer: null,
     approveFlushing: false,
     approveFlushPromise: null,
+    realtimeChannel: null,
+    localWriteUntil: {},
   };
 
   var el = {
@@ -64,18 +58,18 @@
     rows: document.getElementById('rows'),
     stats: document.getElementById('stats'),
     search: document.getElementById('search'),
+    todoOnlyBtn: document.getElementById('todoOnlyBtn'),
     banner: document.getElementById('statusBanner'),
     wakeBanner: document.getElementById('wakeBanner'),
     wakeTitle: document.getElementById('wakeBannerTitle'),
     wakeBody: document.getElementById('wakeBannerBody'),
-    authScreen: document.getElementById('authScreen'),
+    nameModal: document.getElementById('nameModal'),
+    nameInput: document.getElementById('nameInput'),
+    nameStart: document.getElementById('nameStart'),
+    nameNote: document.getElementById('nameNote'),
     emptyHub: document.getElementById('emptyHub'),
     hubAdminHint: document.getElementById('hubAdminHint'),
     appLayout: document.getElementById('appLayout'),
-    githubSignIn: document.getElementById('githubSignIn'),
-    magicSignIn: document.getElementById('magicSignIn'),
-    magicEmail: document.getElementById('magicEmail'),
-    authNote: document.getElementById('authNote'),
     adminModal: document.getElementById('adminModal'),
     adminBody: document.getElementById('adminBody'),
     adminClose: document.getElementById('adminClose'),
@@ -108,6 +102,26 @@
     if (!el.wakeBanner) return;
     el.wakeBanner.hidden = true;
     el.wakeBanner.classList.remove('is-failed');
+  }
+
+  var NAME_KEY = 'i18n.reviewer';
+
+  function reviewerName() {
+    if (state.name) return state.name;
+    return displayName(state.user);
+  }
+
+  function isAnonymous(user) {
+    if (!user) return false;
+    if (user.is_anonymous) return true;
+    var meta = user.app_metadata || {};
+    return meta.provider === 'anonymous';
+  }
+
+  function holdsLease() {
+    var lock = state.lock;
+    if (!lock || !state.user || lock.holder_id !== state.user.id) return false;
+    return new Date(lock.until).getTime() > Date.now();
   }
 
   function displayName(user) {
@@ -148,15 +162,18 @@
     return /^https?:\/\/\S+$/i.test(plain);
   }
 
-  function moduleOf(key) {
-    return key.split('.')[0] || 'other';
+  function syncChapters(allRows) {
+    var keys = (allRows || []).map(function (row) { return row.key; });
+    state.chapters = Chapters.orderChapters(Chapters.deriveChapters(keys));
   }
 
-  function widgetOf(key) {
-    var parts = key.split('.');
-    if (parts.length < 2) return parts[0] || 'root';
-    if (parts[0] === 'player') return parts.slice(0, 3).join('.');
-    return parts.slice(0, 2).join('.');
+  function chapterOf(key) {
+    return Chapters.chapterOf(key, state.chapters);
+  }
+
+  function segmentLabel(prefix) {
+    if (!prefix) return 'All';
+    return Chapters.label(prefix) || prefix;
   }
 
   function approvalEntry(key) {
@@ -171,6 +188,11 @@
   function isStale(key) {
     var a = approvalEntry(key);
     return !!(a && a.stale && !a.approved);
+  }
+
+  /** Unapproved or stale — still needs a reviewer action. */
+  function needsWork(key) {
+    return !isApproved(key);
   }
 
   function formatStampAt(iso) {
@@ -191,6 +213,7 @@
       .map(function (r) {
         return { key: r.key, text: r.text, note: r.note || '', previous_text: r.previous_text || null };
       });
+    syncChapters(state.rowsCache);
   }
 
   function projectFromUrl() {
@@ -201,45 +224,161 @@
     return (new URLSearchParams(location.search).get('locale') || '').toLowerCase();
   }
 
+  function todoFromUrl() {
+    var v = (new URLSearchParams(location.search).get('todo') || '').toLowerCase();
+    return v === '1' || v === 'true' || v === 'yes';
+  }
+
   function setUrlParams(projectSlug, locale) {
     var u = new URL(location.href);
     if (projectSlug) u.searchParams.set('project', projectSlug);
     else u.searchParams.delete('project');
     if (locale) u.searchParams.set('locale', locale);
     else u.searchParams.delete('locale');
+    if (state.todoOnly) u.searchParams.set('todo', '1');
+    else u.searchParams.delete('todo');
     history.replaceState(null, '', u.toString());
+  }
+
+  function syncTodoOnlyBtn() {
+    if (!el.todoOnlyBtn) return;
+    el.todoOnlyBtn.setAttribute('aria-pressed', state.todoOnly ? 'true' : 'false');
+    el.todoOnlyBtn.textContent = state.todoOnly ? 'To-do only · on' : 'To-do only';
+  }
+
+  function setTodoOnly(on, opts) {
+    opts = opts || {};
+    state.todoOnly = !!on;
+    syncTodoOnlyBtn();
+    if (state.project) setUrlParams(state.project.slug, state.locale);
+    state.module = pickDefaultModule(state.rowsCache);
+    if (opts.rerender !== false) {
+      renderModules(state.rowsCache);
+      renderRows();
+    }
+  }
+
+  var FOCUS_STALE_MS = 45000;
+
+  function refreshCanEdit() {
+    state.canEdit = !!(
+      state.user &&
+      state.project &&
+      state.locale &&
+      holdsLease() &&
+      allowedLocales().some(function (l) { return l.locale === state.locale; })
+    );
+  }
+
+  function focusForKey(key) {
+    var f = state.focuses[key];
+    if (!f) return null;
+    if (new Date(f.updated_at).getTime() <= Date.now() - FOCUS_STALE_MS) return null;
+    return f;
+  }
+
+  function focusHeldByOther(key) {
+    var f = focusForKey(key);
+    return !!(f && state.user && f.user_id !== state.user.id);
+  }
+
+  function setFocusMap(rows) {
+    var map = {};
+    (rows || []).forEach(function (row) {
+      if (row && row.key) map[row.key] = row;
+    });
+    state.focuses = map;
+  }
+
+  function stopFocusHeartbeat() {
+    if (state.focusHeartbeatTimer) {
+      clearInterval(state.focusHeartbeatTimer);
+      state.focusHeartbeatTimer = null;
+    }
+  }
+
+  function startFocusHeartbeat(key) {
+    stopFocusHeartbeat();
+    state.focusHeartbeatTimer = setInterval(function () {
+      if (!state.project || !state.locale || state.editingKey !== key) {
+        stopFocusHeartbeat();
+        return;
+      }
+      Hub.heartbeatFocus(state.project.id, state.locale, key)
+        .then(function (row) {
+          if (row) state.focuses[key] = row;
+        })
+        .catch(function () { /* ignore */ });
+    }, 15000);
+  }
+
+  function beginEdit(key) {
+    if (state.pendingKey) return;
+    Hub.claimFocus(state.project.id, state.locale, key, reviewerName())
+      .then(function (row) {
+        if (!row || (state.user && row.user_id !== state.user.id)) {
+          if (row) state.focuses[key] = row;
+          toast(
+            'Being edited by ' + ((row && row.display_name) || 'someone else'),
+            'error',
+          );
+          renderRows();
+          return;
+        }
+        state.focuses[key] = row;
+        state.editingKey = key;
+        state.editingDraft = null;
+        state.editingDraftKey = null;
+        startFocusHeartbeat(key);
+        renderRows();
+      })
+      .catch(function (e) {
+        toast(e.message || 'Could not start edit', 'error');
+      });
+  }
+
+  function endEdit(opts) {
+    opts = opts || {};
+    var key = state.editingKey;
+    stopFocusHeartbeat();
+    state.editingKey = null;
+    state.editingDraft = null;
+    state.editingDraftKey = null;
+    if (!key || !state.project || !state.locale || opts.skipRelease) {
+      if (opts.rerender !== false) renderRows();
+      return Promise.resolve();
+    }
+    return Hub.releaseFocus(state.project.id, state.locale, key)
+      .then(function () {
+        delete state.focuses[key];
+      })
+      .catch(function () { /* ignore */ })
+      .then(function () {
+        if (opts.rerender !== false) renderRows();
+      });
   }
 
   function updateChrome() {
     el.reviewerPill.textContent = state.user
-      ? ('Signed in: ' + displayName(state.user))
-      : 'Signed out';
-    el.signOutBtn.hidden = !state.user;
+      ? ('Reviewer: ' + reviewerName())
+      : 'Reviewer…';
+    el.signOutBtn.hidden = !state.user || isAnonymous(state.user);
 
     var lock = state.lock;
-    var mine = !!(lock && state.user && lock.holder_id === state.user.id);
-    var free = !lock;
-
-    el.lockPill.hidden = !state.project || !state.locale;
-    if (free) {
-      el.lockPill.textContent = 'Locale available';
-      el.lockPill.className = 'pill ok';
-    } else if (mine) {
-      el.lockPill.textContent = 'Under review by you';
-      el.lockPill.className = 'pill ok';
-    } else {
-      el.lockPill.textContent = 'In use by ' + (lock.holder_name || 'someone');
-      el.lockPill.className = 'pill busy';
+    var mine = holdsLease();
+    var busyOther = !!(lock && state.user && lock.holder_id !== state.user.id && new Date(lock.until).getTime() > Date.now());
+    el.lockPill.hidden = !lock || !state.locale;
+    if (lock && state.locale) {
+      var who = lock.holder_name || 'someone';
+      el.lockPill.textContent = mine
+        ? (state.locale.toUpperCase() + ' · you')
+        : (state.locale.toUpperCase() + ' · ' + who);
     }
-
-    el.releaseBtn.hidden = !(state.canEdit && mine);
-    el.checkoutBtn.hidden = !state.user || !state.project || !state.locale;
-    var checkoutBlocked = !free;
-    el.checkoutBtn.disabled = checkoutBlocked || !state.user;
-    el.checkoutBtn.classList.toggle('is-held', !!(state.canEdit && mine));
-    el.checkoutBtn.classList.toggle('is-busy-other', !!(lock && !mine));
-    el.checkoutBtn.classList.toggle('btn-approve', free && !!state.user);
-    el.checkoutBtn.classList.toggle('btn-ghost', !free || !state.user);
+    var assigned = !!(state.user && state.project && state.locale &&
+      allowedLocales().some(function (l) { return l.locale === state.locale; }));
+    el.checkoutBtn.hidden = !assigned;
+    el.checkoutBtn.disabled = !assigned || busyOther || mine;
+    el.releaseBtn.hidden = !mine;
 
     el.adminBtn.hidden = !(state.isAdmin || state.hubAdmin);
     el.downloadBtn.hidden = !(state.isAdmin || state.hubAdmin) || !state.project;
@@ -249,53 +388,85 @@
       return;
     }
 
-    if (!state.canEdit) {
+    var mins = CFG.leaseMinutes || 15;
+    if (!assigned) {
       el.banner.hidden = false;
       el.banner.className = 'banner';
-      if (lock && !mine) {
-        el.banner.textContent = 'Cannot begin review since locked by ' +
-          (lock.holder_name || 'someone else') +
-          ' until ' +
-          (lock.until ? new Date(lock.until).toLocaleString() : 'later') +
-          '. You can browse in read-only mode.';
-      } else {
-        el.banner.textContent = 'View only — press Start Review to claim this locale and approve or edit.';
-      }
+      el.banner.textContent = 'View only — this locale is not assigned to you.';
+    } else if (!mine) {
+      el.banner.hidden = false;
+      el.banner.className = 'banner';
+      el.banner.textContent = busyOther
+        ? ('View only — ' + (lock.holder_name || 'someone') + ' has ' + state.locale.toUpperCase() + ' checked out.')
+        : ('View only — press Start Review for a ' + mins + '-minute checkout. It renews while this tab stays open.');
     } else {
       el.banner.hidden = false;
       el.banner.className = 'banner ok';
-      el.banner.textContent = 'You have an exclusive checkout for ' + state.locale.toUpperCase() +
-        '. Approve stamps a line; Edit to change the translation (Save clears approval). Release when done.';
+      el.banner.textContent = 'You have ' + state.locale.toUpperCase() + ' for ' + mins +
+        ' minutes. The checkout renews while this tab stays open. One person at a time on a focused key.';
     }
   }
 
   function moduleStats(allRows) {
     var by = {};
-    MODULE_ORDER.forEach(function (m) { by[m] = { total: 0, approved: 0 }; });
+    state.chapters.forEach(function (chapter) {
+      by[chapter] = { total: 0, approved: 0, todo: 0 };
+    });
     allRows.forEach(function (r) {
-      var m = moduleOf(r.key);
-      if (!by[m]) by[m] = { total: 0, approved: 0 };
+      var m = chapterOf(r.key);
+      if (!m) return;
+      if (!by[m]) by[m] = { total: 0, approved: 0, todo: 0 };
       by[m].total += 1;
       if (isApproved(r.key)) by[m].approved += 1;
+      else by[m].todo += 1;
     });
     return by;
   }
 
+  /** Chapters that have strings. To-do only hides chapters with nothing left to review. */
+  function chaptersPresent(allRows) {
+    syncChapters(allRows);
+    var stats = moduleStats(allRows);
+    var list = [];
+    state.chapters.forEach(function (chapter) {
+      if (!stats[chapter]) return;
+      if (state.todoOnly ? !stats[chapter].todo : !stats[chapter].total) return;
+      list.push(chapter);
+    });
+    return list;
+  }
+
+  function pickDefaultModule(allRows) {
+    var present = chaptersPresent(allRows);
+    if (present.indexOf(state.module) !== -1) return state.module;
+    return present[0] || '';
+  }
+
   function renderModules(allRows) {
+    var present = chaptersPresent(allRows);
+    if (present.indexOf(state.module) === -1) {
+      state.module = present[0] || '';
+    }
     var stats = moduleStats(allRows);
     el.modList.innerHTML = '';
-    MODULE_ORDER.forEach(function (m) {
-      if (!stats[m] || !stats[m].total) return;
+    present.forEach(function (chapter) {
       var btn = document.createElement('button');
       btn.type = 'button';
-      btn.className = 'mod-btn' + (state.module === m ? ' active' : '');
-      btn.innerHTML = '<span>' + (MODULE_LABELS[m] || m) + '</span>' +
-        '<span class="meta">' + stats[m].approved + ' / ' + stats[m].total + ' approved</span>';
+      var active = state.module === chapter;
+      btn.className = 'mod-btn' + (active ? ' active' : '');
+      if (active) btn.setAttribute('aria-current', 'true');
+      btn.title = chapter;
+      var meta = state.todoOnly
+        ? (stats[chapter].todo + ' to-do')
+        : (stats[chapter].approved + ' / ' + stats[chapter].total + ' approved');
+      btn.innerHTML = '<span>' + escapeHtml(segmentLabel(chapter)) + '</span>' +
+        '<span class="meta">' + meta + '</span>';
       btn.addEventListener('click', function () {
-        state.module = m;
-        state.editingKey = null;
-        renderModules(allRows);
-        renderRows();
+        state.module = chapter;
+        endEdit({ rerender: false }).then(function () {
+          renderModules(allRows);
+          renderRows();
+        });
       });
       el.modList.appendChild(btn);
     });
@@ -304,7 +475,8 @@
   function filteredRows() {
     var q = (state.filter || '').trim().toLowerCase();
     return state.rowsCache.filter(function (r) {
-      if (moduleOf(r.key) !== state.module) return false;
+      if (chapterOf(r.key) !== state.module) return false;
+      if (state.todoOnly && !needsWork(r.key)) return false;
       if (!q) return true;
       var tr = (state.translations[r.key] && state.translations[r.key].text) || '';
       var enPlain = window.UAOAMarkup ? window.UAOAMarkup.plainText(r.text) : r.text;
@@ -336,9 +508,10 @@
     stamp.appendChild(mark);
     var meta = document.createElement('div');
     meta.className = 'approval-stamp-meta';
-    var by = entry && entry.approved_by
-      ? 'reviewer'
-      : (entry && entry.approved_at && !entry.approved_by ? 'initial import' : '—');
+    var by = entry && entry.approved_by_name
+      ? entry.approved_by_name
+      : (entry && entry.approved_at && !entry.approved_by ? 'initial import'
+        : (entry && entry.approved_by ? 'reviewer' : '—'));
     var at = formatStampAt(entry && entry.approved_at);
     meta.innerHTML =
       '<span class="approval-stamp-by">by ' + escapeHtml(by) + '</span>' +
@@ -410,10 +583,13 @@
       trText = state.editingDraft;
     }
 
+    var foreignFocus = focusHeldByOther(r.key);
+    var focusInfo = focusForKey(r.key);
     var row = document.createElement('article');
     row.className = 'row' +
       (pending ? ' is-pending' : '') +
       (stale ? ' is-stale' : '') +
+      (foreignFocus ? ' is-focused-other' : '') +
       (saveError && !approved ? ' is-save-failed' : '');
     row.dataset.key = r.key;
 
@@ -481,7 +657,15 @@
     actions.className = 'actions';
     var entry = approvalEntry(r.key);
 
-    if (!state.canEdit) {
+    if (foreignFocus) {
+      var focusPill = document.createElement('span');
+      focusPill.className = 'pill busy';
+      focusPill.textContent = 'Editing: ' + (focusInfo.display_name || 'someone');
+      actions.appendChild(focusPill);
+      if (approved) {
+        actions.appendChild(makeStamp(entry, { canUnapprove: false }));
+      }
+    } else if (!state.canEdit) {
       if (approved) {
         actions.appendChild(makeStamp(entry, { canUnapprove: false }));
       } else if (stale) {
@@ -515,10 +699,7 @@
       cancel.disabled = pendingSave;
       cancel.addEventListener('click', function () {
         if (state.pendingKey) return;
-        state.editingKey = null;
-        state.editingDraft = null;
-        state.editingDraftKey = null;
-        renderRows();
+        endEdit();
       });
       actions.appendChild(save);
       actions.appendChild(cancel);
@@ -557,13 +738,14 @@
     edit.type = 'button';
     edit.className = 'btn btn-edit';
     edit.textContent = 'Edit';
-    edit.disabled = !!disabled;
+    edit.disabled = !!disabled || focusHeldByOther(key);
     edit.addEventListener('click', function () {
-      if (state.pendingKey) return;
-      state.editingKey = key;
-      state.editingDraft = null;
-      state.editingDraftKey = null;
-      renderRows();
+      if (state.pendingKey || focusHeldByOther(key)) return;
+      if (state.editingKey && state.editingKey !== key) {
+        endEdit({ rerender: false }).then(function () { beginEdit(key); });
+        return;
+      }
+      beginEdit(key);
     });
     return edit;
   }
@@ -573,7 +755,11 @@
     approve.type = 'button';
     approve.className = 'btn btn-approve';
     approve.textContent = stale ? 'Re-approve' : 'Approve';
-    approve.addEventListener('click', function () { approveKey(key); });
+    approve.disabled = focusHeldByOther(key);
+    approve.addEventListener('click', function () {
+      if (focusHeldByOther(key)) return;
+      approveKey(key);
+    });
     return approve;
   }
 
@@ -582,20 +768,33 @@
     var rows = filteredRows();
     var approved = rows.filter(function (r) { return isApproved(r.key); }).length;
     var stale = rows.filter(function (r) { return isStale(r.key); }).length;
-    el.stats.textContent = (MODULE_LABELS[state.module] || state.module) +
-      ' · ' + rows.length + ' strings · ' + approved + ' approved' +
-      (stale ? ' · ' + stale + ' stale' : '');
+    var todoInModule = state.rowsCache.filter(function (r) {
+      return chapterOf(r.key) === state.module && needsWork(r.key);
+    }).length;
+    var heading = segmentLabel(state.module);
+    if (state.todoOnly) {
+      el.stats.textContent = heading +
+        ' · ' + rows.length + ' to-do' +
+        (stale ? ' · ' + stale + ' stale' : '') +
+        (state.filter ? ' (filtered)' : '');
+    } else {
+      el.stats.textContent = heading +
+        ' · ' + rows.length + ' strings · ' + approved + ' approved · ' + todoInModule + ' to-do' +
+        (stale ? ' · ' + stale + ' stale' : '');
+    }
 
     if (!rows.length) {
-      el.rows.innerHTML = '<div class="empty">No strings in this module' +
-        (state.filter ? ' match your filter' : '') + '.</div>';
+      var why = state.todoOnly
+        ? (state.filter ? 'No to-do strings match your filter.' : 'No to-do strings in this segment.')
+        : ('No strings in this segment' + (state.filter ? ' match your filter' : '') + '.');
+      el.rows.innerHTML = '<div class="empty">' + why + '</div>';
       return;
     }
 
     var groups = {};
     var order = [];
     rows.forEach(function (r) {
-      var w = widgetOf(r.key);
+      var w = Chapters.groupOf(r.key, state.module);
       if (!groups[w]) { groups[w] = []; order.push(w); }
       groups[w].push(r);
     });
@@ -605,7 +804,7 @@
       var block = document.createElement('section');
       block.className = 'widget-block';
       var head = document.createElement('header');
-      head.textContent = w;
+      head.textContent = Chapters.groupLabel(w, state.module);
       block.appendChild(head);
       groups[w].forEach(function (r) {
         block.appendChild(renderRow(r));
@@ -633,6 +832,7 @@
       stale: false,
       approved_at: new Date().toISOString(),
       approved_by: state.user && state.user.id,
+      approved_by_name: reviewerName(),
       _local: true,
     });
     state.translations[key] = entry;
@@ -656,11 +856,18 @@
     });
     state.approveHeld.push(payload);
     state.approveFlushing = true;
-    state.approveFlushPromise = Hub.approveKeys(state.project.id, state.locale, payload.keys)
+    payload.keys.forEach(markLocalWrite);
+    state.approveFlushPromise = Hub.approveKeys(
+      state.project.id,
+      state.locale,
+      payload.keys,
+      reviewerName(),
+    )
       .then(function (rows) {
         (rows || []).forEach(function (row) {
           state.translations[row.key] = row;
           delete state.approveErrors[row.key];
+          markLocalWrite(row.key);
         });
         state.approveHeld = state.approveHeld.filter(function (p) { return p !== payload; });
         renderModules(state.rowsCache);
@@ -701,13 +908,16 @@
     setPending(key, 'unapprove');
     renderRows();
     settleApproveQueue().then(function () {
+      markLocalWrite(key);
       return Hub.unapproveKey(state.project.id, state.locale, key);
     }).then(function () {
+      markLocalWrite(key);
       if (state.translations[key]) {
         state.translations[key] = Object.assign({}, state.translations[key], {
           approved: false,
           stale: false,
           approved_by: null,
+          approved_by_name: null,
           approved_at: null,
           en_fp: null,
         });
@@ -730,62 +940,22 @@
     setPending(key, 'save');
     renderRows();
     settleApproveQueue().then(function () {
+      markLocalWrite(key);
       return Hub.saveTranslation(state.project.id, state.locale, key, text);
     }).then(function (row) {
       state.translations[key] = row;
+      markLocalWrite(key);
       clearPending();
-      state.editingKey = null;
-      state.editingDraft = null;
-      state.editingDraftKey = null;
-      toast('Saved — re-approve when ready', 'ok');
-      renderModules(state.rowsCache);
-      renderRows();
+      return endEdit({ skipRelease: false, rerender: false }).then(function () {
+        toast('Saved — re-approve when ready', 'ok');
+        renderModules(state.rowsCache);
+        renderRows();
+      });
     }).catch(function (e) {
       clearPending();
       toast(e.message || 'Save failed', 'error');
       renderRows();
     });
-  }
-
-  function claimLocale() {
-    return Hub.claimLease(
-      state.project.id,
-      state.locale,
-      CFG.leaseMinutes || 15,
-      displayName(state.user)
-    ).then(function (lease) {
-      state.lock = lease;
-      state.canEdit = !!(lease && state.user && lease.holder_id === state.user.id);
-      updateChrome();
-      return lease;
-    });
-  }
-
-  function releaseLocale() {
-    return Hub.releaseLease(state.project.id, state.locale).then(function () {
-      state.lock = null;
-      state.canEdit = false;
-      state.editingKey = null;
-      updateChrome();
-      toast('Locale released — view only until you check out again.');
-    }).catch(function (e) {
-      toast(e.message || 'Release failed', 'error');
-    });
-  }
-
-  function heartbeat() {
-    if (!state.canEdit || !state.project || !state.locale) return;
-    Hub.heartbeatLease(state.project.id, state.locale, CFG.leaseMinutes || 15)
-      .then(function (lease) {
-        if (lease) state.lock = lease;
-        if (!lease || (state.user && lease.holder_id !== state.user.id)) {
-          state.canEdit = false;
-          updateChrome();
-          renderRows();
-          toast('Checkout lost — locale taken or expired');
-        }
-      })
-      .catch(function () { /* ignore transient */ });
   }
 
   function allowedLocales() {
@@ -818,28 +988,95 @@
     el.projectLabel.hidden = !state.projects.length;
   }
 
+  function markLocalWrite(key) {
+    state.localWriteUntil[key] = Date.now() + 2500;
+  }
+
+  function isLocalWrite(key) {
+    var until = state.localWriteUntil[key];
+    if (!until) return false;
+    if (Date.now() > until) {
+      delete state.localWriteUntil[key];
+      return false;
+    }
+    return true;
+  }
+
+  function stopRealtime() {
+    if (!state.realtimeChannel) return Promise.resolve();
+    var ch = state.realtimeChannel;
+    state.realtimeChannel = null;
+    return Hub.removeChannel(ch).catch(function () { /* ignore */ });
+  }
+
+  function startRealtime(projectId, locale) {
+    return stopRealtime().then(function () {
+      state.realtimeChannel = Hub.subscribeLocale(projectId, locale, {
+        onTranslation: function (payload) {
+          var row = payload.new;
+          var old = payload.old;
+          var key = (row && row.key) || (old && old.key);
+          if (!key || state.locale !== locale) return;
+          if (isLocalWrite(key)) return;
+          if (payload.eventType === 'DELETE') {
+            delete state.translations[key];
+          } else if (row) {
+            state.translations[key] = row;
+          }
+          renderModules(state.rowsCache);
+          renderRows();
+        },
+        onFocus: function (payload) {
+          var row = payload.new;
+          var old = payload.old;
+          var key = (row && row.key) || (old && old.key);
+          if (!key || state.locale !== locale) return;
+          if (payload.eventType === 'DELETE') {
+            delete state.focuses[key];
+          } else if (row) {
+            state.focuses[key] = row;
+          }
+          renderRows();
+        },
+      });
+    });
+  }
+
   function loadLocale(code) {
     if (!state.project || !code) return Promise.resolve();
-    state.locale = code;
-    state.editingKey = null;
-    state.approveErrors = {};
-    setUrlParams(state.project.slug, code);
-    el.localeSelect.value = code;
+    return endEdit({ skipRelease: false, rerender: false }).then(function () {
+      state.locale = code;
+      state.approveErrors = {};
+      setUrlParams(state.project.slug, code);
+      el.localeSelect.value = code;
 
-    return Promise.all([
-      Hub.loadTranslations(state.project.id, code),
-      Hub.loadLease(state.project.id, code),
-    ]).then(function (parts) {
-      var map = {};
-      (parts[0] || []).forEach(function (row) { map[row.key] = row; });
-      state.translations = map;
-      state.lock = parts[1];
-      state.canEdit = !!(state.lock && state.user && state.lock.holder_id === state.user.id);
-      hideWake();
-      updateChrome();
-      renderModules(state.rowsCache);
-      renderRows();
+      return Promise.all([
+        Hub.loadTranslations(state.project.id, code),
+        Hub.loadFocuses(state.project.id, code),
+        Hub.loadLease(state.project.id, code),
+      ]).then(function (parts) {
+        var map = {};
+        (parts[0] || []).forEach(function (row) { map[row.key] = row; });
+        state.translations = map;
+        setFocusMap(parts[1]);
+        state.lock = parts[2] || null;
+        refreshCanEdit();
+        startLeaseHeartbeat();
+        hideWake();
+        updateChrome();
+        renderModules(state.rowsCache);
+        renderRows();
+        return startRealtime(state.project.id, code);
+      });
     });
+  }
+
+  function rememberProject(project) {
+    if (!project) return;
+    var idx = state.projects.findIndex(function (row) { return row.id === project.id; });
+    if (idx >= 0) state.projects[idx] = project;
+    else state.projects.push(project);
+    if (state.project && state.project.id === project.id) state.project = project;
   }
 
   function loadProject(slug) {
@@ -872,10 +1109,7 @@
       if (wanted && !allowed.some(function (l) { return l.locale === wanted; })) {
         wanted = allowed[0] && allowed[0].locale;
       }
-      if (!MODULE_ORDER.includes(state.module) ||
-          !state.rowsCache.some(function (r) { return moduleOf(r.key) === state.module; })) {
-        state.module = 'common';
-      }
+      state.module = pickDefaultModule(state.rowsCache);
       if (!wanted) {
         state.locale = '';
         updateChrome();
@@ -886,28 +1120,52 @@
     });
   }
 
-  function showSignedOut() {
-    state.user = null;
-    state.projects = [];
-    state.project = null;
-    el.authScreen.hidden = false;
+  function showNameGate(message) {
+    el.nameModal.hidden = false;
     el.emptyHub.hidden = true;
     el.appLayout.hidden = true;
     el.projectLabel.hidden = true;
     el.localeLabel.hidden = true;
+    if (el.nameInput && document.activeElement !== el.nameInput) {
+      el.nameInput.value = state.name || el.nameInput.value || '';
+    }
+    if (el.nameNote) {
+      el.nameNote.hidden = !message;
+      el.nameNote.textContent = message || '';
+    }
     updateChrome();
+    if (el.nameInput) el.nameInput.focus();
   }
 
+  function showSignedOut() {
+    endEdit({ skipRelease: true, rerender: false });
+    stopRealtime();
+    stopLeaseHeartbeat();
+    state.user = null;
+    state.projects = [];
+    state.project = null;
+    state.lock = null;
+    state.focuses = {};
+    openingReview = null;
+    showNameGate();
+  }
+
+  var openingReview = null;
+
   function showSignedIn(user) {
+    if (openingReview && state.user && user && state.user.id === user.id) return openingReview;
     state.user = user;
-    el.authScreen.hidden = true;
-    el.signOutBtn.hidden = false;
+    el.nameModal.hidden = true;
     updateChrome();
 
-    return Hub.probeHealth()
+    var join = isAnonymous(user)
+      ? Hub.enterAsReviewer(projectFromUrl() || null)
+      : Hub.acceptInvites();
+
+    openingReview = Hub.probeHealth()
       .then(function () {
         hideWake();
-        return Hub.acceptInvites();
+        return join;
       })
       .then(function () {
         return Promise.all([Hub.listMyProjects(), Hub.isHubAdmin()]);
@@ -930,6 +1188,7 @@
         showWake(true, e.message || 'Could not reach Supabase. Retry shortly.');
         toast(e.message || 'API unavailable', 'error');
       });
+    return openingReview;
   }
 
   function unapprovedCounts() {
@@ -1014,6 +1273,62 @@
     }
   }
 
+  function localeCodeFromPath(path) {
+    var parts = String(path || '').replace(/\\/g, '/').split('/');
+    var name = parts[parts.length - 1] || '';
+    if (!name.endsWith('.json')) return null;
+    if (name.endsWith('.notes.json') || name === 'manifest.json') return null;
+    return name.replace(/\.json$/, '');
+  }
+
+  function parseLocalesFiles(fileList, sourceLocale) {
+    var files = Array.prototype.slice.call(fileList || []);
+    var byCode = {};
+    var reads = files.map(function (file) {
+      var code = localeCodeFromPath(file.webkitRelativePath || file.name);
+      if (!code) return Promise.resolve(null);
+      return file.text().then(function (text) {
+        byCode[code] = JSON.parse(text);
+      });
+    });
+    return Promise.all(reads).then(function () {
+      if (!(sourceLocale in byCode)) {
+        throw new Error('Missing source locale file ' + sourceLocale + '.json');
+      }
+      if (!Object.keys(byCode).length) {
+        throw new Error('No locale JSON files found');
+      }
+      return byCode;
+    });
+  }
+
+  function parseLocalesZip(file, sourceLocale) {
+    if (!window.JSZip) return Promise.reject(new Error('JSZip is not loaded'));
+    return window.JSZip.loadAsync(file).then(function (zip) {
+      var byCode = {};
+      var jobs = [];
+      zip.forEach(function (relativePath, entry) {
+        if (entry.dir) return;
+        var code = localeCodeFromPath(relativePath);
+        if (!code) return;
+        jobs.push(
+          entry.async('string').then(function (text) {
+            byCode[code] = JSON.parse(text);
+          }),
+        );
+      });
+      return Promise.all(jobs).then(function () {
+        if (!(sourceLocale in byCode)) {
+          throw new Error('Missing source locale file ' + sourceLocale + '.json');
+        }
+        if (!Object.keys(byCode).length) {
+          throw new Error('No locale JSON files found in zip');
+        }
+        return byCode;
+      });
+    });
+  }
+
   function renderAdmin() {
     var p = state.project;
     var html = '';
@@ -1036,6 +1351,14 @@
           escapeHtml(state.locales.map(function (l) { return l.locale; }).join(', ')) + '"></label>' +
         '<button type="button" class="btn btn-ghost" id="saveProjectBtn">Save project</button>' +
         '<button type="button" class="btn btn-approve" id="pushRepoBtn">Push to repo</button></section>';
+
+      html += '<section class="admin-section"><h3>Upload locales</h3>' +
+        '<p class="note">Load catalogs from a locales folder or zip. Skip *.notes.json and manifest.json. Requires ' +
+        escapeHtml(p.source_locale || 'en') + '.json. Same sticky-approval rules as GitHub ingest.</p>' +
+        '<label>Folder <input type="file" id="uploadDir" webkitdirectory multiple></label>' +
+        '<label>Zip <input type="file" id="uploadZip" accept=".zip,application/zip"></label>' +
+        '<label><input type="checkbox" id="uploadInitialApproved"> Mark non-empty translations approved (first import only)</label>' +
+        '<button type="button" class="btn btn-approve" id="uploadLocalesBtn">Upload</button></section>';
 
       html += '<section class="admin-section"><h3>Credentials</h3>' +
         '<button type="button" class="btn btn-ghost" id="rotateSecretBtn">Rotate push secret</button>' +
@@ -1089,7 +1412,7 @@
           github_branch: document.getElementById('admBranch').value.trim() || 'main',
           locales_path: document.getElementById('admPath').value.trim() || 'locales',
         }).then(function (updated) {
-          state.project = updated;
+          rememberProject(updated);
           return Hub.setLocales(p.id, locales);
         }).then(function () {
           toast('Project saved', 'ok');
@@ -1101,10 +1424,88 @@
     var pushBtn = document.getElementById('pushRepoBtn');
     if (pushBtn) {
       pushBtn.addEventListener('click', function () {
-        if (!window.confirm('Push current locale files to ' + (p.github_repo || 'repo') + '?')) return;
-        Hub.pushToRepo(p.id).then(function (data) {
-          toast('Pushed to ' + data.repo, 'ok');
+        var typedPath = (document.getElementById('admPath').value || '').trim() || 'locales';
+        Hub.getProject(p.id).then(function (fresh) {
+          rememberProject(fresh);
+          var path = fresh.locales_path || 'locales';
+          var repo = fresh.github_repo || 'repo';
+          var branch = fresh.github_branch || 'main';
+          var prompt = 'Push current locale files to ' + repo + ' (' + branch + ') at ' + path + '?';
+          if (typedPath !== path) {
+            prompt += '\n\nThe locales path in the form (' + typedPath +
+              ') is not saved. This push uses the saved path.';
+          }
+          if (!window.confirm(prompt)) return null;
+          return Hub.pushToRepo(fresh.id).then(function (data) {
+            if (data.unchanged) {
+              toast('No translation file changes to push for ' + data.repo, 'ok');
+              return;
+            }
+            var n = (data.written && data.written.length) || 0;
+            toast(
+              'Pushed ' + n + ' file(s) to ' + data.repo + ' at ' + (data.path || path) +
+                (data.commitSha ? ' (' + String(data.commitSha).slice(0, 7) + ')' : ''),
+              'ok',
+            );
+          });
         }).catch(function (e) { toast(e.message || 'Push failed', 'error'); });
+      });
+    }
+
+    var uploadBtn = document.getElementById('uploadLocalesBtn');
+    if (uploadBtn) {
+      uploadBtn.addEventListener('click', function () {
+        var dirInput = document.getElementById('uploadDir');
+        var zipInput = document.getElementById('uploadZip');
+        var initial = document.getElementById('uploadInitialApproved').checked
+          ? 'approved'
+          : 'unapproved';
+        var sourceLocale = p.source_locale || 'en';
+        var zipFile = zipInput && zipInput.files && zipInput.files[0];
+        var dirFiles = dirInput && dirInput.files && dirInput.files.length
+          ? Array.prototype.slice.call(dirInput.files)
+          : [];
+        var parsePromise;
+        if (zipFile) {
+          parsePromise = parseLocalesZip(zipFile, sourceLocale);
+        } else if (dirFiles.length) {
+          parsePromise = parseLocalesFiles(dirFiles, sourceLocale);
+        } else {
+          toast('Choose a locales folder or zip first', 'error');
+          return;
+        }
+        uploadBtn.disabled = true;
+        parsePromise
+          .then(function (locales) {
+            return Hub.importCatalog(p.id, locales, {
+              sourceLocale: sourceLocale,
+              initialApproval: initial,
+            });
+          })
+          .then(function (data) {
+            if (data && data.noop) {
+              toast('Catalog unchanged (same content hash)', 'ok');
+            } else {
+              toast(
+                'Imported ' + (data.sourceKeys || 0) + ' keys' +
+                  (data.changedKeys ? ' · ' + data.changedKeys + ' English changed' : ''),
+                'ok',
+              );
+            }
+            if (dirInput) dirInput.value = '';
+            if (zipInput) zipInput.value = '';
+            return Hub.listMyProjects().then(function (list) {
+              state.projects = list;
+              fillProjectSelect();
+              return loadProject(p.slug).then(renderAdmin);
+            });
+          })
+          .catch(function (e) {
+            toast(e.message || 'Upload failed', 'error');
+          })
+          .finally(function () {
+            uploadBtn.disabled = false;
+          });
       });
     }
 
@@ -1160,51 +1561,99 @@
     }
   }
 
+  function claimLocale() {
+    if (!state.project || !state.locale) return Promise.resolve();
+    return Hub.claimLease(state.project.id, state.locale, reviewerName()).then(function (lease) {
+      state.lock = lease;
+      refreshCanEdit();
+      updateChrome();
+      renderRows();
+      return lease;
+    });
+  }
+
+  function releaseLocale() {
+    if (!state.project || !state.locale) return Promise.resolve();
+    return Hub.releaseLease(state.project.id, state.locale).then(function () {
+      state.lock = null;
+      state.editingKey = null;
+      refreshCanEdit();
+      updateChrome();
+      renderRows();
+      toast('Locale released — view only until you check out again.');
+    }).catch(function (e) {
+      toast(e.message || 'Release failed', 'error');
+    });
+  }
+
+  function startLeaseHeartbeat() {
+    stopLeaseHeartbeat();
+    state.leaseTimer = setInterval(function () {
+      if (!holdsLease() || !state.project || !state.locale) return;
+      Hub.heartbeatLease(state.project.id, state.locale).then(function (lease) {
+        if (lease) state.lock = lease;
+        refreshCanEdit();
+      }).catch(function () { /* next interval retries */ });
+    }, 120000);
+  }
+
+  function stopLeaseHeartbeat() {
+    if (state.leaseTimer) clearInterval(state.leaseTimer);
+    state.leaseTimer = null;
+  }
+
   function boot() {
     if (!CFG.supabaseUrl || !CFG.supabaseAnonKey) {
-      el.authScreen.hidden = false;
-      el.authNote.hidden = false;
-      el.authNote.textContent = 'Set supabaseUrl and supabaseAnonKey in config.js, then reload.';
+      showNameGate('Set supabaseUrl and supabaseAnonKey in config.js, then reload.');
       return;
     }
 
     try {
       Hub.ensureClient();
     } catch (e) {
-      el.authScreen.hidden = false;
-      el.authNote.hidden = false;
-      el.authNote.textContent = e.message || String(e);
+      showNameGate(e.message || String(e));
       return;
     }
 
-    el.githubSignIn.addEventListener('click', function () {
-      Hub.signInWithGitHub().catch(function (e) {
-        toast(e.message || 'GitHub sign-in failed', 'error');
-      });
-    });
+    state.name = sessionStorage.getItem(NAME_KEY) || '';
+    state.todoOnly = todoFromUrl();
+    syncTodoOnlyBtn();
 
-    el.magicSignIn.addEventListener('click', function () {
-      var email = (el.magicEmail.value || '').trim();
-      if (!email) {
-        el.magicEmail.focus();
+    function startWithName() {
+      var name = (el.nameInput.value || '').trim();
+      if (name.length < 2) {
+        showNameGate('Enter at least two characters.');
         return;
       }
-      Hub.signInWithMagicLink(email).then(function () {
-        el.authNote.hidden = false;
-        el.authNote.textContent = 'Check your email for the magic link.';
+      state.name = name.slice(0, 80);
+      sessionStorage.setItem(NAME_KEY, state.name);
+      el.nameStart.disabled = true;
+      Hub.getSession().then(function (session) {
+        if (session && session.user) return session.user;
+        return Hub.signInAnonymously().then(function (data) {
+          return data.user || data.session.user;
+        });
+      }).then(function (user) {
+        return showSignedIn(user);
       }).catch(function (e) {
-        toast(e.message || 'Magic link failed', 'error');
+        showNameGate(e.message || 'Could not start a review session');
+      }).then(function () {
+        el.nameStart.disabled = false;
       });
+    }
+
+    el.nameStart.addEventListener('click', startWithName);
+    el.nameInput.addEventListener('keydown', function (ev) {
+      if (ev.key === 'Enter') startWithName();
     });
 
     el.signOutBtn.addEventListener('click', function () {
+      stopLeaseHeartbeat();
       Hub.signOut().then(showSignedOut);
     });
 
     el.projectSelect.addEventListener('change', function () {
       settleApproveQueue().then(function () {
-        if (state.canEdit) return releaseLocale();
-      }).finally(function () {
         loadProject(el.projectSelect.value);
       });
     });
@@ -1212,22 +1661,31 @@
     el.localeSelect.addEventListener('change', function () {
       var next = el.localeSelect.value;
       var prev = state.locale;
+      var held = holdsLease();
       settleApproveQueue().then(function () {
         if (Object.keys(state.approveErrors).length) {
           el.localeSelect.value = prev;
           toast('Some approvals did not save — retry the highlighted rows', 'error');
           return;
         }
-        var go = function () { loadLocale(next); };
-        if (state.canEdit && prev) return releaseLocale().finally(go);
-        go();
+        var release = held && state.project
+          ? Hub.releaseLease(state.project.id, prev)
+          : Promise.resolve();
+        return release.then(function () {
+          state.lock = null;
+          return loadLocale(next);
+        });
       });
+    });
+
+    el.search.addEventListener('input', function () {
+      state.filter = el.search.value;
+      renderRows();
     });
 
     el.checkoutBtn.addEventListener('click', function () {
       if (el.checkoutBtn.disabled) return;
       claimLocale().then(function (lease) {
-        renderRows();
         if (lease && state.user && lease.holder_id === state.user.id) {
           toast('Checked out — you can approve and edit', 'ok');
         } else {
@@ -1239,17 +1697,29 @@
     });
 
     el.releaseBtn.addEventListener('click', function () {
-      releaseLocale().then(function () { renderRows(); });
+      releaseLocale();
     });
 
-    el.search.addEventListener('input', function () {
-      state.filter = el.search.value;
-      renderRows();
-    });
+    if (el.todoOnlyBtn) {
+      el.todoOnlyBtn.addEventListener('click', function () {
+        setTodoOnly(!state.todoOnly);
+      });
+    }
 
     el.adminBtn.addEventListener('click', function () {
       el.adminModal.hidden = false;
-      renderAdmin();
+      var current = state.project;
+      if (!current || !Hub.getProject) {
+        renderAdmin();
+        return;
+      }
+      Hub.getProject(current.id).then(function (fresh) {
+        rememberProject(fresh);
+        renderAdmin();
+      }).catch(function (e) {
+        renderAdmin();
+        toast(e.message || 'Could not reload project settings', 'error');
+      });
     });
     el.adminClose.addEventListener('click', function () {
       el.adminModal.hidden = true;
@@ -1258,7 +1728,30 @@
       downloadZip();
     });
 
-    setInterval(heartbeat, 120000);
+    var leaveHandled = false;
+    function releaseLockOnLeave() {
+      if (leaveHandled) return;
+      if (!holdsLease() || !state.project || !state.locale) return;
+      if (state.approveFlushing || state.approveHeld.length || Object.keys(state.approveQueue).length) return;
+      var token = Hub.accessToken();
+      if (!token || !CFG.supabaseUrl || !CFG.supabaseAnonKey) return;
+      leaveHandled = true;
+      try {
+        fetch(CFG.supabaseUrl.replace(/\/$/, '') + '/rest/v1/rpc/release_locale_lease', {
+          method: 'POST',
+          keepalive: true,
+          headers: {
+            apikey: CFG.supabaseAnonKey,
+            Authorization: 'Bearer ' + token,
+            'Content-Type': 'application/json',
+            Prefer: 'return=minimal',
+          },
+          body: JSON.stringify({ pid: state.project.id, loc: state.locale }),
+        });
+      } catch (e) { /* tab is closing */ }
+    }
+    window.addEventListener('pagehide', releaseLockOnLeave);
+    window.addEventListener('beforeunload', releaseLockOnLeave);
 
     Hub.onAuthChange(function (_event, session) {
       if (session && session.user) showSignedIn(session.user);

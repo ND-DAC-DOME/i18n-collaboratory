@@ -16,6 +16,8 @@
 }
 
 * { box-sizing: border-box; }
+/* Author display values (grid, flex, inline-flex) beat the UA [hidden] rule. */
+[hidden] { display: none !important; }
 html, body { margin: 0; min-height: 100%; }
 body {
   font-family: var(--font);
@@ -107,11 +109,54 @@ button, input, textarea, select { font: inherit; }
   height: fit-content;
   position: sticky; top: 78px;
 }
+@media (max-width: 860px) {
+  /* After the sticky rule. A pinned sidebar on the stacked layout hides later segments. */
+  .sidebar { position: static; }
+}
 .sidebar h2 {
   margin: 0 0 10px; font-size: 12px; letter-spacing: .04em;
   text-transform: uppercase; color: var(--muted);
 }
 .mod-list { display: flex; flex-direction: column; gap: 6px; }
+/* Sticky sidebar is taller than the viewport on long catalogs. Scroll the
+   segment list so the heading, note, and page header stay reachable. */
+@media (min-width: 861px) {
+  aside.sidebar {
+    display: flex;
+    flex-direction: column;
+    max-height: calc(100vh - 94px);
+    overflow: hidden;
+  }
+  aside.sidebar .mod-list {
+    flex: 1 1 auto;
+    min-height: 0;
+    max-height: calc(100vh - 240px);
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+  aside.sidebar .mod-list::-webkit-scrollbar {
+    width: 12px;
+    background: #EEF3FB;
+  }
+  aside.sidebar .mod-list::-webkit-scrollbar-track {
+    background: #EEF3FB;
+    border-radius: 999px;
+  }
+  aside.sidebar .mod-list::-webkit-scrollbar-thumb {
+    background: var(--teal);
+    border-radius: 999px;
+    min-height: 40px;
+  }
+  aside.sidebar .mod-list::-webkit-scrollbar-thumb:hover {
+    background: var(--navy);
+  }
+  @supports not selector(::-webkit-scrollbar) {
+    aside.sidebar .mod-list {
+      scrollbar-width: thin;
+      scrollbar-color: var(--teal) #EEF3FB;
+    }
+  }
+}
 .mod-btn {
   text-align: left; border: 1.5px solid var(--line); background: #fff;
   border-radius: 10px; padding: 10px 12px; cursor: pointer; color: var(--navy);
@@ -149,8 +194,25 @@ button, input, textarea, select { font: inherit; }
   margin-bottom: 12px;
 }
 .toolbar .stats { font-size: 13px; color: var(--muted); font-weight: 600; }
+.toolbar-filters {
+  display: flex; flex-wrap: wrap; gap: 8px; align-items: center;
+  justify-content: flex-end;
+  flex: 1 1 240px;
+}
+.filter-toggle {
+  flex: 0 0 auto;
+  background: #fff;
+  border: 1.5px solid var(--line);
+  color: var(--navy);
+  font-weight: 700;
+}
+.filter-toggle[aria-pressed="true"] {
+  background: var(--warn-bg);
+  border-color: #F0D39A;
+  color: var(--warn);
+}
 .search {
-  flex: 1 1 220px; max-width: 320px;
+  flex: 1 1 180px; max-width: 320px;
   padding: 9px 12px; border-radius: 999px;
   border: 1.5px solid var(--line); background: #fff;
 }
@@ -325,6 +387,10 @@ button, input, textarea, select { font: inherit; }
 @keyframes btn-spin { to { transform: rotate(360deg); } }
 
 .row.is-pending { background: #F8FBFD; }
+.row.is-focused-other {
+  outline: 1px solid color-mix(in srgb, var(--teal) 45%, transparent);
+  background: color-mix(in srgb, var(--teal) 6%, white);
+}
 .row.is-save-failed { background: #FFF8F7; }
 .row-save-error {
   grid-column: 1 / -1;
@@ -345,8 +411,6 @@ button, input, textarea, select { font: inherit; }
   position: fixed; inset: 0; background: rgba(9,19,36,.45);
   display: grid; place-items: center; z-index: 50; padding: 16px;
 }
-/* display:grid above beats the UA [hidden] rule — force dismiss */
-.modal-backdrop[hidden] { display: none !important; }
 .modal {
   width: min(440px, 100%);
   background: #fff; border-radius: 16px; padding: 22px;
@@ -417,8 +481,13 @@ button, input, textarea, select { font: inherit; }
 
 
 /* Auth + hub */
-.auth-screen, .empty-hub {
-  max-width: 420px;
+.auth-screen {
+  max-width: 440px;
+  margin: 48px auto;
+  padding: 0 16px;
+}
+.empty-hub {
+  max-width: 520px;
   margin: 48px auto;
   padding: 0 16px;
 }
@@ -429,7 +498,18 @@ button, input, textarea, select { font: inherit; }
   padding: 24px;
 }
 .auth-card h2, .empty-hub h2 { margin: 0 0 8px; color: var(--navy); }
-.auth-card p, .empty-hub p { color: var(--muted); font-size: 14px; }
+.auth-card p, .empty-hub p { margin: 0 0 12px; color: var(--muted); font-size: 14px; line-height: 1.5; }
+.auth-card p:last-child, .empty-hub p:last-child { margin-bottom: 0; }
+/* Signed-in with nothing to review: one card, centered under the header. */
+body:has(#emptyHub:not([hidden])) {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+}
+body:has(#emptyHub:not([hidden])) > #emptyHub {
+  margin: auto;
+  width: min(520px, calc(100% - 32px));
+}
 .auth-divider {
   margin: 16px 0;
   text-align: center;
@@ -453,6 +533,7 @@ button, input, textarea, select { font: inherit; }
   width: 100%;
 }
 .auth-note { margin-top: 12px; color: var(--ok); font-size: 13px; }
+#nameNote { color: var(--danger); }
 
 .modal-wide { max-width: 640px; width: calc(100vw - 32px); }
 .admin-body { max-height: 60vh; overflow: auto; }

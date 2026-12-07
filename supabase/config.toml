@@ -21,6 +21,7 @@ enabled = true
 site_url = "http://127.0.0.1:8787"
 additional_redirect_urls = ["http://127.0.0.1:8787", "http://localhost:8787"]
 enable_signup = true
+enable_anonymous_sign_ins = true
 
 [auth.email]
 enable_signup = true
@@ -34,6 +35,9 @@ redirect_uri = "http://127.0.0.1:54321/auth/v1/callback"
 
 [functions.ingest]
 verify_jwt = false
+
+[functions.import-catalog]
+verify_jwt = true
 
 [functions.credentials]
 verify_jwt = true
