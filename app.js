@@ -977,6 +977,13 @@
     el.localeLabel.hidden = !allowed.length;
   }
 
+  /** Duplicate catalog retired after Website became the single review project. */
+  var RETIRED_PROJECT_SLUGS = { 'uaoa-organizational-readiness-platform': true };
+
+  function visibleProjects(list) {
+    return (list || []).filter(function (p) { return !RETIRED_PROJECT_SLUGS[p.slug]; });
+  }
+
   function fillProjectSelect() {
     el.projectSelect.innerHTML = '';
     state.projects.forEach(function (p) {
@@ -985,7 +992,7 @@
       opt.textContent = p.name;
       el.projectSelect.appendChild(opt);
     });
-    el.projectLabel.hidden = !state.projects.length;
+    el.projectLabel.hidden = state.projects.length < 2;
   }
 
   function markLocalWrite(key) {
@@ -1171,7 +1178,7 @@
         return Promise.all([Hub.listMyProjects(), Hub.isHubAdmin()]);
       })
       .then(function (parts) {
-        state.projects = parts[0] || [];
+        state.projects = visibleProjects(parts[0]);
         state.hubAdmin = !!parts[1];
         fillProjectSelect();
         if (!state.projects.length) {
@@ -1392,7 +1399,7 @@
         }).then(function (created) {
           toast('Project created', 'ok');
           return Hub.listMyProjects().then(function (list) {
-            state.projects = list;
+            state.projects = visibleProjects(list);
             fillProjectSelect();
             return loadProject(created.slug).then(renderAdmin);
           });
@@ -1495,7 +1502,7 @@
             if (dirInput) dirInput.value = '';
             if (zipInput) zipInput.value = '';
             return Hub.listMyProjects().then(function (list) {
-              state.projects = list;
+              state.projects = visibleProjects(list);
               fillProjectSelect();
               return loadProject(p.slug).then(renderAdmin);
             });
